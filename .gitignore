@@ -37,3 +37,6 @@ activity_zones.json
 home_state.json
 home_state.tmp
 journal/
+activity/
+ignore_boxes.json
+ignore_boxes.tmp

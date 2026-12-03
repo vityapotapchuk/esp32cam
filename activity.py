@@ -155,7 +155,11 @@ def db_init():
         duration REAL,               -- секунд (візит / скільки був удома)
         count INTEGER,               -- скільки об'єктів групи було в кадрі
         text TEXT NOT NULL,          -- готовий текст англійською
-        snap TEXT)                   -- ім'я JPEG у activity/""")
+        snap TEXT,                   -- ім'я JPEG у activity/
+        boxes TEXT)                  -- JSON [{cls, conf, box 0..1}] — для «Not a person»""")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(activity_log)")}
+    if "boxes" not in cols:
+        con.execute("ALTER TABLE activity_log ADD COLUMN boxes TEXT")
     con.execute("CREATE INDEX IF NOT EXISTS activity_ts ON activity_log(ts)")
     con.commit()
     con.close()
@@ -171,7 +175,33 @@ def db_list(limit=200, before=None):
         rows = con.execute("SELECT * FROM activity_log ORDER BY ts DESC LIMIT ?",
                            (limit,)).fetchall()
     con.close()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["boxes"] = _boxes(d.get("boxes"))
+        out.append(d)
+    return out
+
+
+def _boxes(raw):
+    try:
+        v = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        return []
+    return v if isinstance(v, list) else []
+
+
+def db_get(row_id):
+    """Один запис журналу (boxes — уже список) або None."""
+    con = sqlite3.connect(JOURNAL_DB)
+    con.row_factory = sqlite3.Row
+    r = con.execute("SELECT * FROM activity_log WHERE id = ?", (int(row_id),)).fetchone()
+    con.close()
+    if r is None:
+        return None
+    d = dict(r)
+    d["boxes"] = _boxes(d.get("boxes"))
+    return d
 
 
 def snap_path(name):
@@ -206,6 +236,7 @@ class _Presence:
         self.last_pts = []          # точки в останньому кадрі, де група була
         self.last_jpg = None        # кадр, де група була востаннє
         self.max_count = 0
+        self.last_boxes = []        # рамки 0..1 в останньому кадрі (для «Not a person»)
 
 
 class _Visit:
@@ -329,21 +360,26 @@ class ActivityLog:
         cfg = load_zones()
         zones = cfg["zones"]
         pts = {"person": [], "pet": []}
+        boxes = {"person": [], "pet": []}
         for d in dets:
             g = self._group(d.get("cls"))
             if g:
                 pts[g].append(self._foot(d["box"], w, h))
+                x1, y1, x2, y2 = d["box"]
+                boxes[g].append({"cls": d["cls"], "conf": d.get("conf"),
+                                 "box": [round(x1 / w, 4), round(y1 / h, 4),
+                                         round(x2 / w, 4), round(y2 / h, 4)]})
         out = []
         with self.lock:
             for g, st in self.groups.items():
-                out += self._presence(ts, g, st, pts[g], jpg, cfg, zones)
+                out += self._presence(ts, g, st, pts[g], jpg, cfg, zones, boxes[g])
             out += self._zone_visits(ts, pts, jpg, cfg, zones)
             out += self._guard_step(ts, out)
         for ev in out:
             self._store(ev)
         return out
 
-    def _presence(self, ts, g, st, pts, jpg, cfg, zones):
+    def _presence(self, ts, g, st, pts, jpg, cfg, zones, boxes=None):
         events = []
         if pts:
             if not st.present:
@@ -361,9 +397,11 @@ class ActivityLog:
                             else f"{name} came in" if door
                             else f"{name} in the room")
                     events.append({"ts": st.since, "kind": kind, "actor": g,
-                                   "count": len(pts), "text": text, "jpg": jpg})
+                                   "count": len(pts), "text": text, "jpg": jpg,
+                                   "boxes": list(boxes or [])})
             st.last_seen = ts
             st.last_pts = list(pts)
+            st.last_boxes = list(boxes or [])
             st.max_count = max(st.max_count, len(pts))
             if jpg is not None:
                 st.last_jpg = jpg
@@ -380,7 +418,8 @@ class ActivityLog:
                 kind = "leave"
                 text = f"{name} left the room"
             events.append({"ts": st.last_seen, "kind": kind, "actor": g, "count": st.max_count,
-                           "duration": stay, "text": text, "jpg": st.last_jpg})
+                           "duration": stay, "text": text, "jpg": st.last_jpg,
+                           "boxes": getattr(st, "last_boxes", [])})
             st.last_jpg = None
         elif not st.present and st.cand_since is not None and ts - st.last_seen > 3.0:
             st.cand_since = None    # мигнуло і зникло — не подія
@@ -445,10 +484,11 @@ class ActivityLog:
         try:
             con = sqlite3.connect(JOURNAL_DB)
             cur = con.execute(
-                "INSERT INTO activity_log (ts, local, kind, actor, zone, duration, count, text, snap) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO activity_log (ts, local, kind, actor, zone, duration, count, text, snap, boxes) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (ev["ts"], ev["local"], ev["kind"], ev["actor"], ev.get("zone"),
-                 ev.get("duration"), ev.get("count"), ev["text"], snap))
+                 ev.get("duration"), ev.get("count"), ev["text"], snap,
+                 json.dumps(ev["boxes"]) if ev.get("boxes") else None))
             con.commit()
             ev["id"] = cur.lastrowid
             con.close()

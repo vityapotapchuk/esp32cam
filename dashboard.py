@@ -31,6 +31,7 @@ from flask import Flask, Response, jsonify, request, send_file
 from detect import (MODEL_PATH, STREAM_URL, TARGET_CLASSES, MjpegGrabber,
                     enhance, letterbox, postprocess)
 import motion_config
+import ignore
 import activity
 
 CAM = "http://192.168.1.186"
@@ -206,6 +207,8 @@ class Detector(threading.Thread):
                 if conf_thres > 0.35 or min_area > 0 or zone:
                     raw = self._apply_filters(raw, frame.shape, conf_thres,
                                               min_area, zone)
+                # «Not a person» з журналу: місця, де YOLO помиляється
+                raw = ignore.filter_raw(raw, frame.shape, TARGET_CLASSES)
 
                 # --- рамки
                 vis = frame
@@ -840,6 +843,45 @@ def api_zones_set():
     except OSError as e:
         return jsonify({"ok": False, "error": str(e)}), 500
     return jsonify({"ok": True, **cfg})
+
+
+@app.route("/api/ignore", methods=["GET"])
+def api_ignore_list():
+    """Місця, де детектор помилявся («Not a person»)."""
+    return jsonify({"ok": True, "items": ignore.load()})
+
+
+@app.route("/api/ignore", methods=["POST"])
+def api_ignore_set():
+    """{"activity_id": N} — запам'ятати рамки цього запису журналу;
+    {"remove": "<id>"} — забути місце."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "JSON object expected"}), 400
+    try:
+        if "remove" in data:
+            if not ignore.remove(data["remove"]):
+                return jsonify({"ok": False, "error": "no such spot"}), 404
+            return jsonify({"ok": True, "items": ignore.load()})
+        row = activity.db_get(int(data.get("activity_id")))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bad activity_id"}), 400
+    except OSError as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+    if row is None:
+        return jsonify({"ok": False, "error": "no such entry"}), 404
+    if not row["boxes"]:
+        return jsonify({"ok": False, "error": "this entry has no boxes"}), 409
+    added = []
+    try:
+        for b in row["boxes"][:5]:
+            it = ignore.add(b.get("cls"), b.get("box"), note=row.get("local") or "")
+            if it:
+                added.append(it)
+    except OSError as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+    _log(f"[ignore] +{len(added)} from activity #{row['id']}")
+    return jsonify({"ok": True, "added": added, "items": ignore.load()})
 
 
 @app.route("/api/clips/<int:cid>/video")
