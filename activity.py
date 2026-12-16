@@ -29,12 +29,13 @@
 
 Режим «вдома нікого» (охорона)
 ------------------------------
-Людина вийшла через двері (leave_home) → стан «leaving». Якщо за
-AWAY_AFTER_S (5 хв) людина не з'явилась знову → стан «away»: детектор
-шле в Telegram кожну детекцію руху. Щойно людина знову вдома → стан
-«home», сповіщення вимикаються (з запасом ALERT_GRACE_S, щоб кліп
-того, хто зайшов, теж пішов у Telegram). Стан лежить у home_state.json
-і переживає рестарт сервісу.
+Людина зникла біля дверей і DOOR_GONE_S (10 с) її не видно → leave_home →
+стан «away» (AWAY_AFTER_S = 0, без проміжного очікування): детектор працює
+повністю і шле в Telegram кожну детекцію руху. Щойно людина знову в кадрі
+→ стан «home», сповіщення вимикаються (з запасом ALERT_GRACE_S, щоб кліп
+того, хто зайшов, теж пішов у Telegram), а детектор засинає (dashboard.py:
+вдома YOLO не працює, лише дешевий рух у зоні дверей). Стан лежить у
+home_state.json і переживає рестарт сервісу.
 
 Події лежать у journal.db, таблиця activity_log; до кожної — JPEG-кадр
 у activity/ (останні MAX_SNAPS файлів).
@@ -58,7 +59,8 @@ ARRIVE_S = {"person": 1.0, "pet": 2.0}     # скільки триматись, 
 GONE_S = {"person": 20.0, "pet": 40.0}     # скільки не бачити, щоб «піти»
 ZONE_GAP_S = 8.0                           # пауза, після якої візит у зону скінчився
 
-AWAY_AFTER_S = 300.0                       # скільки нікого після «пішов з дому» → охорона
+DOOR_GONE_S = 10.0                         # людину не видно біля дверей стільки → «пішла з дому»
+AWAY_AFTER_S = 0.0                         # скільки нікого після «пішов з дому» → охорона
 ALERT_GRACE_S = 60.0                       # ще стільки шлемо після повернення людини
 GUARD_PATH = HERE / "home_state.json"
 
@@ -309,6 +311,13 @@ class ActivityLog:
                         "text": "Nobody home · motion alerts on", "jpg": None})
         return out
 
+    def rest(self):
+        """Детектор засинає (вдома): тихо забути, хто був у кадрі, без подій «пішов»."""
+        with self.lock:
+            for g in self.groups:
+                self.groups[g] = _Presence()
+            self.visits = {}
+
     def tick(self, ts):
         """Без кадрів (детектор на паузі за графіком) — лише перевірити таймер охорони."""
         with self.lock:
@@ -391,9 +400,14 @@ class ActivityLog:
                     st.present = True
                     st.since = st.cand_since
                     door = self._at_door(st.first_pts, zones)
-                    kind = "arrive" if door else "appear"
                     name = self._name(g, cfg, len(pts))
-                    text = (f"{name} came home" if door and g == "person"
+                    if door and g == "person" and self.guard["state"] == "home":
+                        door = False             # вдома й так: це просто людина біля дверей
+                        text = f"{name} at the door"
+                    else:
+                        text = None
+                    kind = "arrive" if door else "appear"
+                    text = text or (f"{name} came home" if door and g == "person"
                             else f"{name} came in" if door
                             else f"{name} in the room")
                     events.append({"ts": st.since, "kind": kind, "actor": g,
@@ -405,7 +419,8 @@ class ActivityLog:
             st.max_count = max(st.max_count, len(pts))
             if jpg is not None:
                 st.last_jpg = jpg
-        elif st.present and ts - st.last_seen >= GONE_S[g]:
+        elif st.present and ts - st.last_seen >= (
+                DOOR_GONE_S if g == "person" and self._at_door(st.last_pts, zones) else GONE_S[g]):
             st.present = False
             st.cand_since = None
             stay = st.last_seen - st.since

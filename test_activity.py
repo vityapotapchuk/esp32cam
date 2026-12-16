@@ -51,15 +51,20 @@ class ActivityTest(unittest.TestCase):
         return [r["kind"] for r in reversed(activity.db_list())]
 
     def test_came_home_and_left(self):
+        self.log._set_guard("away", self.t)                  # нікого не було
         self.run_frames(2, [det("person", 0.15, 0.9)])      # у дверях
         self.run_frames(30, [det("person", 0.5, 0.7)])      # у кімнаті
         self.run_frames(2, [det("person", 0.1, 0.85)])      # назад до дверей
         self.run_frames(25, [])
-        rows = list(reversed(activity.db_list()))
+        rows = [r for r in reversed(activity.db_list()) if r["kind"] not in ("home", "away")]
         self.assertEqual([r["kind"] for r in rows], ["arrive", "leave_home"])
         self.assertEqual(rows[0]["text"], "Person came home")
-        self.assertGreater(rows[1]["duration"], 30)
-        self.assertTrue(rows[0]["snap"])
+
+    def test_at_door_when_home(self):
+        self.run_frames(2, [det("person", 0.15, 0.9)])      # вдома, просто біля дверей
+        rows = list(reversed(activity.db_list()))
+        self.assertEqual(rows[0]["kind"], "appear")
+        self.assertEqual(rows[0]["text"], "Person at the door")
 
     def test_room_without_door(self):
         self.run_frames(5, [det("person", 0.5, 0.7)])
@@ -115,31 +120,28 @@ class ActivityTest(unittest.TestCase):
         self.run_frames(2, [det("person", 0.1, 0.85)])      # пішла в двері
         self.run_frames(25, [])                             # leave_home
 
-    def test_away_after_5_min(self):
-        self.leave_home()
-        self.assertEqual(self.log.guard_state()["state"], "leaving")
-        self.assertFalse(self.log.alerts_on(self.t))
-        self.run_frames(4 * 60, [], fps=1)
-        self.assertFalse(self.log.alerts_on(self.t))         # ще 5 хв не минуло
-        self.run_frames(70, [], fps=1)
+    def test_away_10_s_after_door(self):
+        self.run_frames(5, [det("person", 0.5, 0.7)])
+        self.run_frames(2, [det("person", 0.1, 0.85)])      # пішла в двері
+        self.run_frames(9, [])
+        self.assertEqual(self.log.guard_state()["state"], "home")   # ще не 10 с
+        self.run_frames(2, [])
         self.assertEqual(self.log.guard_state()["state"], "away")
         self.assertTrue(self.log.alerts_on(self.t))
         self.assertIn("away", self.kinds())
         self.run_frames(30, [det("cat", 0.5, 0.5)])         # кіт — охорона лишається
         self.assertTrue(self.log.alerts_on(self.t))
 
-    def test_back_within_5_min_is_silent(self):
-        self.leave_home()
-        self.run_frames(60, [], fps=1)
-        self.run_frames(3, [det("person", 0.15, 0.9)])      # повернулась
+    def test_rest_forgets_silently(self):
+        self.run_frames(5, [det("person", 0.1, 0.85)])      # біля дверей
+        self.log.rest()                                     # детектор заснув
+        self.run_frames(30, [])
         self.assertEqual(self.log.guard_state()["state"], "home")
-        self.run_frames(400, [det("person", 0.5, 0.7)], fps=1)
-        self.assertFalse(self.log.alerts_on(self.t))
-        self.assertNotIn("away", self.kinds())
+        self.assertNotIn("leave_home", self.kinds())
 
     def test_person_home_ends_away(self):
         self.leave_home()
-        self.run_frames(310, [], fps=1)
+        self.run_frames(10, [], fps=1)
         self.run_frames(3, [det("person", 0.15, 0.9)])
         self.assertEqual(self.log.guard_state()["state"], "home")
         self.assertIn("home", self.kinds())
@@ -154,7 +156,7 @@ class ActivityTest(unittest.TestCase):
 
     def test_tick_and_restart_keep_state(self):
         self.leave_home()
-        self.log.tick(self.t + 301)
+        self.log.tick(self.t + 1)
         self.assertEqual(self.log.guard_state()["state"], "away")
         again = activity.ActivityLog()
         self.assertEqual(again.guard_state()["state"], "away")

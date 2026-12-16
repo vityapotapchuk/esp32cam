@@ -37,6 +37,12 @@ import activity
 CAM = "http://192.168.1.186"
 PORT = 8084
 JPEG_QUALITY = 80
+# Детектор (YOLO) працює лише коли вдома нікого (охорона в activity.py).
+# Вдома — сон: тільки дешевий рух у зоні дверей, який будить YOLO на
+# WATCH_TAIL_S, щоб побачити, як людина виходить. Графік тоді не діє.
+GUARD_ONLY = True
+WATCH_TAIL_S = 30.0
+DOOR_MOTION_PCT = 1.5          # % змінених пікселів біля дверей = рух
 
 # --- дебаунс подій детекції -----------------------------------------------
 # Хибні спалахи (крісло при зміні освітлення) живуть 1-2 кадри (~0.2 с).
@@ -120,6 +126,35 @@ class Detector(threading.Thread):
         self.sched_active = True
         self.sched_reason = "schedule-on"
         self.sched_profile = "weekday"
+        # «Лише коли нікого вдома» (GUARD_ONLY): вдома YOLO спить, дивимось
+        # тільки на рух у зоні дверей; рух там будить YOLO на WATCH_TAIL_S.
+        self.mode = "full"             # off | sleep | door | away | full
+        self._door_prev = None
+        self._door_key = None
+        self.watch_until = 0.0
+        self._resting = False
+
+    def _door_motion(self, frame):
+        """Чи є рух біля дверей (дешево: сірий зменшений кадр, різниця з попереднім).
+        None — зони дверей немає, тоді режим «лише коли нікого вдома» не діє."""
+        doors = [z for z in activity.load_zones()["zones"] if z["kind"] == "door"]
+        if not doors:
+            self._door_prev = None
+            return None
+        xs = [p[0] for z in doors for p in z["points"]]
+        ys = [p[1] for z in doors for p in z["points"]]
+        h, w = frame.shape[:2]
+        # людина біля дверей вища за «ноги» в зоні: беремо запас угору і вбоки
+        x1, x2 = max(0.0, min(xs) - 0.08), min(1.0, max(xs) + 0.08)
+        y1, y2 = max(0.0, min(ys) - 0.25), min(1.0, max(ys) + 0.1)
+        key = (round(x1, 3), round(y1, 3), round(x2, 3), round(y2, 3))
+        roi = frame[int(y1 * h):max(int(y2 * h), int(y1 * h) + 2), int(x1 * w):max(int(x2 * w), int(x1 * w) + 2)]
+        gray = cv2.GaussianBlur(cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (48, 64)), (5, 5), 0)
+        prev, self._door_prev = self._door_prev, gray
+        if prev is None or self._door_key != key:
+            self._door_key = key
+            return False
+        return float((cv2.absdiff(gray, prev) > 25).mean() * 100) >= DOOR_MOTION_PCT
 
     def run(self):
         # 4 дефолтні intra-op потоки ORT крутяться по ~100% CPU навіть
@@ -147,7 +182,26 @@ class Detector(threading.Thread):
             # Вдома нікого (охорона) — детектор працює й поза графіком:
             # всі детекції йдуть у Telegram. Ручний вимикач — важливіший.
             away = activity_log.alerts_on()
-            if not self.enabled or (not sched_on and not away):
+            now0 = time.time()
+            peek = self.grabber.read() if GUARD_ONLY and self.enabled and not away else None
+            door = self._door_motion(peek) if peek is not None else None
+            if door:
+                self.watch_until = now0 + WATCH_TAIL_S
+            if not self.enabled:
+                mode = "off"
+            elif GUARD_ONLY and (away or door is not None):
+                leaving = activity_log.guard_state()["state"] == "leaving"
+                mode = "away" if away else "door" if (now0 < self.watch_until or leaving) else "sleep"
+            else:
+                mode = "full" if (sched_on or away) else "sleep"
+            with self.lock:
+                self.mode = mode
+            if mode == "sleep" and not self._resting and GUARD_ONLY:
+                activity_log.rest()          # хто був у кадрі — забуваємо тихо
+                self._resting = True
+            elif mode != "sleep":
+                self._resting = False
+            if mode in ("off", "sleep"):
                 if self.enabled:
                     activity_log.tick(time.time())   # таймер «5 хв нікого» іде й на паузі
                 # Детектор вимкнено кнопкою або графіком: YOLO-інференс не
@@ -655,9 +709,9 @@ def _on_activity(ev):
                     duration=ev.get("duration"), count=ev.get("count"),
                     text=ev.get("text"), snap=ev.get("snap"))
     if etype == "guard":
-        msg = ("🔒 Вдома нікого вже 5 хв — надсилаю всі детекції руху"
+        msg = ("🔒 Вдома нікого — детектор руху увімкнено, надсилаю всі детекції"
                if ev["kind"] == "away" else
-               "🏠 Хтось удома — сповіщення про рух вимкнено")
+               "🏠 Хтось удома — детектор руху вимкнено")
         threading.Thread(target=send_message, args=(msg,), daemon=True).start()
 
 
@@ -719,6 +773,7 @@ def state_payload():
         sched_active = detector.sched_active
         sched_reason = detector.sched_reason
         sched_profile = detector.sched_profile
+        det_mode = detector.mode
     frame_age = None
     if grabber.frame is not None:
         frame_age = 0  # останній кадр у пам'яті; вік не критичний
@@ -731,7 +786,7 @@ def state_payload():
                    "clients": status.get("stream_clients")},
         "detector": {"fps": fps, "frames": frames, "motion_pct": motion,
                      "detections": dets, "error": det_error,
-                     "enabled": detector.enabled,
+                     "enabled": detector.enabled, "mode": det_mode,
                      "schedule": {"active": sched_active,
                                   "reason": sched_reason,
                                   "profile": sched_profile}},
